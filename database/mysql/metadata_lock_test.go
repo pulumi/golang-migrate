@@ -140,8 +140,6 @@ func TestMetadataLockScheduleFromParams(t *testing.T) {
 	}
 }
 
-// fakeRetries records pauses instead of sleeping, and its jitter adds a quarter of the
-// delay, so a 40s delay pauses for 50s.
 func fakeRetries(timeouts []uint, delay time.Duration) (*Mysql, *[]time.Duration) {
 	var slept []time.Duration
 	return &Mysql{
@@ -257,8 +255,6 @@ func TestMetadataLockRetriesAgainstHeldLock(t *testing.T) {
 		_, err = blocker.ExecContext(ctx, "CREATE TABLE held (id INT PRIMARY KEY)")
 		require.NoError(t, err)
 
-		// holdLock opens a transaction that reads `held`, taking a shared metadata lock
-		// that blocks any ALTER until the transaction ends.
 		holdLock := func() *sql.Tx {
 			tx, err := blocker.BeginTx(ctx, nil)
 			require.NoError(t, err)

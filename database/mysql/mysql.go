@@ -301,7 +301,6 @@ func (m *Mysql) Open(url string) (database.Driver, error) {
 	return mx, nil
 }
 
-// metadataLockScheduleFromParams reads x-metadata-lock-timeouts and x-metadata-lock-retry-delay.
 // The older x-metadata-lock-timeout and x-metadata-lock-retries pair is still accepted and
 // expands to its original flat schedule: retries+1 attempts of the same timeout, 0.5–1s apart.
 func metadataLockScheduleFromParams(params map[string]string) ([]uint, time.Duration, error) {
@@ -446,8 +445,6 @@ func (m *Mysql) Run(migration io.Reader) error {
 	})
 }
 
-// runOnce makes one attempt at a migration under its own StatementTimeout, first setting
-// lock_wait_timeout unless timeout is 0.
 func (m *Mysql) runOnce(migr []byte, timeout uint) error {
 	ctx := context.Background()
 	if m.config.StatementTimeout != 0 {
@@ -505,8 +502,6 @@ func describeLockWaitTimeout(timeout uint) string {
 	return fmt.Sprintf("%ds", timeout)
 }
 
-// describeLockWaitTimeouts renders a schedule as "1 attempt of 4s", "3 attempts of 4s
-// each" or "4 attempts with timeouts of 1s, 1s, 4s, 10s".
 func describeLockWaitTimeouts(timeouts []uint) string {
 	if len(timeouts) == 1 {
 		return "1 attempt of " + describeLockWaitTimeout(timeouts[0])
