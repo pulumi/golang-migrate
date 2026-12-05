@@ -17,7 +17,7 @@ On top of `upstream/master` (currently synced past the `v4.19.1` tag, up to upst
 | Commit subject | What it changes |
 |---|---|
 | Add metadata lock retries to the mysql driver | The actual feature patch. ~60 lines in `database/mysql/mysql.go`. Adds retry-on-`ER_LOCK_WAIT_TIMEOUT` behavior with configurable count and backoff. Default retry count is 0 (opt-in). |
-| Escalating metadata-lock retry schedule | Replaces the flat timeout × retry count with a per-attempt timeout list (`MetadataLockTimeouts`, `x-metadata-lock-timeouts`) and a jittered pause between attempts (`MetadataLockRetryDelay`), so retries start short and escalate instead of repeatedly stalling traffic for the full timeout. The old URL params still parse into an equivalent flat schedule. Adds `database.Error.Unwrap`. |
+| Escalating metadata-lock retry schedule | Replaces the flat timeout × retry count with a per-attempt timeout list (`MetadataLockTimeouts`, `x-metadata-lock-timeouts`) and a jittered pause between attempts (`MetadataLockRetryDelay`), so retries start short and escalate instead of repeatedly stalling traffic for the full timeout. The old URL params still parse into an equivalent flat schedule (pauses of 0.5–1s instead of exactly 1s; `retries` above 1000 is rejected). **Breaking for Go callers:** removes `Config.MetadataLockTimeout`/`MetadataLockRetries`; use `MetadataLockTimeouts: FlatMetadataLockTimeouts(timeout, retries)` and set `MetadataLockRetryDelay` explicitly, since it defaults to no pause. `StatementTimeout` now bounds each attempt rather than the whole schedule. The give-up error now reads "couldn't obtain metadata lock in N attempts ...". Adds `database.Error.Unwrap`, so `errors.Is`/`errors.As` now see the driver error inside any `database.Error` a migration returns. |
 | Restore make target behavior to what our existing scripts expect | Reshapes `build-cli` to a single output path via `$(CLI_BUILD_OUTPUT)`. Used by pulumi/service and pulumi-self-hosted-installers build scripts. |
 | Rename module path to github.com/pulumi/golang-migrate/v4 | Mechanical sed pass renaming the module. Re-run on every upstream sync (see below). |
 | Prune to mysql-only: drop non-mysql drivers and sources | Deletes all non-MySQL database drivers, non-`file`/`iofs`/`stub`/`testing` sources, the `internal/cli/build_*.go` build-tag registration files, and the deprecated `cli/` package. Hardcodes mysql + file imports directly in `cmd/migrate/main.go`. |
@@ -30,7 +30,7 @@ On top of `upstream/master` (currently synced past the `v4.19.1` tag, up to upst
 | Merge `upstream/master` (past the `v4.19.1` tag) | Upstream's `v4.19.1` is still their latest *tagged release*, but `master` had moved 9 commits past it. Pulled those in via `git merge` rather than cherry-pick, since several were dependency bumps worth reconciling against ours (kept our newer pins where we'd already bumped further; kept our pruned `go.mod` over upstream's full unpruned driver set). Left out the yugabyte test update and a pgx v5 bump from that range — both touch drivers this fork prunes. Puts us at parity with (and slightly ahead of, pending upstream's next tag) `golang-migrate/migrate`'s latest release. |
 | Upgrade all dependencies | `go get -u -t ./...` plus `go mod tidy`, test-only deps included (testcontainers-go 0.43 → 0.44). `golang.org/x/sys`, `x/crypto`, the otel 1.47 modules and `gopsutil` now declare `go 1.26`, so `go.mod`'s minimum moved from `1.25.0` to `1.26.0` and the CI matrix is now `1.26.x`/`1.27.x`. Consumers building the CLI with `go install` need Go 1.26+ (or `GOTOOLCHAIN=auto`). |
 
-The substantive hand-maintained edits are tiny: ~73 lines in `mysql.go`, a slim Makefile, and a 6-line hardcoded-imports patch to `cmd/migrate/main.go`. Everything else is mechanical (sed, deletions, `go mod tidy` output).
+The substantive hand-maintained edits are small: the metadata-lock retry code in `mysql.go` (with its tests in `metadata_lock_test.go`), a slim Makefile, and a 6-line hardcoded-imports patch to `cmd/migrate/main.go`. Everything else is mechanical (sed, deletions, `go mod tidy` output).
 
 ## Maintaining the fork
 
@@ -40,8 +40,9 @@ The substantive hand-maintained edits are tiny: ~73 lines in `mysql.go`, a slim 
 git fetch upstream
 git checkout -b kmosher/upstream-sync-$(date +%Y%m%d) upstream/master
 
-# 1. Cherry-pick the three substantive commits
+# 1. Cherry-pick the substantive commits
 git cherry-pick <sha of "Add metadata lock retries...">
+git cherry-pick <sha of "Escalating metadata-lock retry schedule...">
 git cherry-pick <sha of "Restore make target behavior...">
 git cherry-pick <sha of "Prune to mysql-only...">
 

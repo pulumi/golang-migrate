@@ -53,7 +53,9 @@ type Config struct {
 	// migration file: an attempt that times out on a metadata lock (ER_LOCK_WAIT_TIMEOUT)
 	// moves on to the next entry, and the file fails once the list is exhausted. Empty
 	// leaves the server's lock_wait_timeout alone and makes a single attempt. An entry of 0
-	// skips setting lock_wait_timeout for that attempt.
+	// skips setting lock_wait_timeout for that attempt, so it runs under the session's
+	// current value: the server's unless an earlier entry set one on this connection.
+	// StatementTimeout applies to each attempt, not to the whole schedule.
 	MetadataLockTimeouts []uint
 	// MetadataLockRetryDelay is the minimum pause between attempts; each pause is drawn
 	// uniformly from [delay, 2*delay).
@@ -301,7 +303,7 @@ func (m *Mysql) Open(url string) (database.Driver, error) {
 
 // metadataLockScheduleFromParams reads x-metadata-lock-timeouts and x-metadata-lock-retry-delay.
 // The older x-metadata-lock-timeout and x-metadata-lock-retries pair is still accepted and
-// expands to its original flat schedule: retries+1 attempts of the same timeout, about 1s apart.
+// expands to its original flat schedule: retries+1 attempts of the same timeout, 0.5–1s apart.
 func metadataLockScheduleFromParams(params map[string]string) ([]uint, time.Duration, error) {
 	legacyTimeout, legacyRetries := params["x-metadata-lock-timeout"], params["x-metadata-lock-retries"]
 	if legacyTimeout != "" || legacyRetries != "" {
@@ -335,9 +337,15 @@ func metadataLockScheduleFromParams(params map[string]string) ([]uint, time.Dura
 	}
 	delay := time.Duration(0)
 	if raw := params["x-metadata-lock-retry-delay"]; raw != "" {
+		if len(timeouts) == 0 {
+			return nil, 0, fmt.Errorf("x-metadata-lock-retry-delay requires x-metadata-lock-timeouts")
+		}
 		delay, err = time.ParseDuration(raw)
 		if err != nil {
 			return nil, 0, fmt.Errorf("could not parse x-metadata-lock-retry-delay as duration: %w", err)
+		}
+		if delay < 0 {
+			return nil, 0, fmt.Errorf("x-metadata-lock-retry-delay must not be negative, got %s", raw)
 		}
 	}
 	return timeouts, delay, nil
@@ -349,7 +357,8 @@ const MaxFlatMetadataLockRetries = 1000
 
 // FlatMetadataLockTimeouts builds the schedule of the older timeout-and-retry-count
 // settings: retries+1 attempts of the same timeout, where 0 keeps the server's
-// lock_wait_timeout. It returns nil when there is nothing to retry.
+// lock_wait_timeout. It returns nil when neither setting is in effect (timeout 0 and no
+// retries), so the migration runs once without touching lock_wait_timeout.
 func FlatMetadataLockTimeouts(timeout, retries uint) ([]uint, error) {
 	if retries > MaxFlatMetadataLockRetries {
 		return nil, fmt.Errorf("retries must be at most %d, got %d", MaxFlatMetadataLockRetries, retries)
@@ -461,11 +470,13 @@ func (m *Mysql) runOnce(migr []byte, timeout uint) error {
 
 func (m *Mysql) runWithMetadataLockRetries(migr []byte, attempt func(timeout uint) error) error {
 	timeouts := m.config.MetadataLockTimeouts
+	var lastErr error
 	for i, timeout := range timeouts {
 		err := attempt(timeout)
 		if !isLockWaitTimeout(err) {
 			return err
 		}
+		lastErr = err
 		if i == len(timeouts)-1 {
 			break
 		}
@@ -475,26 +486,39 @@ func (m *Mysql) runWithMetadataLockRetries(migr []byte, attempt func(timeout uin
 			describeLockWaitTimeout(timeouts[i+1]), m.helpSuffix())
 		m.doSleep(pause)
 	}
-	return database.Error{
-		Err: fmt.Sprintf("couldn't obtain metadata lock in %d attempts with timeouts of %s.%s",
-			len(timeouts), describeLockWaitTimeouts(timeouts), m.helpSuffix()),
+	exhausted := database.Error{
+		Err: fmt.Sprintf("couldn't obtain metadata lock in %s.%s",
+			describeLockWaitTimeouts(timeouts), m.helpSuffix()),
 		Query: migr,
 	}
+	var mysqlErr *mysql.MySQLError
+	if errors.As(lastErr, &mysqlErr) {
+		exhausted.OrigErr = mysqlErr
+	}
+	return exhausted
 }
 
 func describeLockWaitTimeout(timeout uint) string {
 	if timeout == 0 {
-		return "the server's lock_wait_timeout"
+		return "the session's lock_wait_timeout"
 	}
 	return fmt.Sprintf("%ds", timeout)
 }
 
+// describeLockWaitTimeouts renders a schedule as "1 attempt of 4s", "3 attempts of 4s
+// each" or "4 attempts with timeouts of 1s, 1s, 4s, 10s".
 func describeLockWaitTimeouts(timeouts []uint) string {
+	if len(timeouts) == 1 {
+		return "1 attempt of " + describeLockWaitTimeout(timeouts[0])
+	}
+	if slices.Min(timeouts) == slices.Max(timeouts) {
+		return fmt.Sprintf("%d attempts of %s each", len(timeouts), describeLockWaitTimeout(timeouts[0]))
+	}
 	described := make([]string, len(timeouts))
 	for i, timeout := range timeouts {
 		described[i] = describeLockWaitTimeout(timeout)
 	}
-	return strings.Join(described, ", ")
+	return fmt.Sprintf("%d attempts with timeouts of %s", len(timeouts), strings.Join(described, ", "))
 }
 
 func (m *Mysql) helpSuffix() string {
@@ -543,7 +567,7 @@ func ParseMetadataLockTimeouts(s string) ([]uint, error) {
 			return nil, fmt.Errorf("%q is not a whole number of seconds: %w", part, err)
 		}
 		if timeout == 0 {
-			return nil, fmt.Errorf("timeouts must be at least 1 second, got %q", s)
+			return nil, fmt.Errorf("timeouts must be at least 1 second, got %q", part)
 		}
 		timeouts = append(timeouts, uint(timeout))
 	}

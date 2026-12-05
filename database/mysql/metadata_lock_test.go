@@ -31,7 +31,7 @@ func TestParseMetadataLockTimeouts(t *testing.T) {
 		{in: "1,,4", wantErr: "not a whole number"},
 		{in: "1,-4", wantErr: "not a whole number"},
 		{in: "1.5", wantErr: "not a whole number"},
-		{in: "1,0,4", wantErr: "at least 1 second"},
+		{in: "1,0,4", wantErr: `at least 1 second, got "0"`},
 	}
 	for _, tc := range testcases {
 		t.Run(tc.in, func(t *testing.T) {
@@ -70,6 +70,16 @@ func TestMetadataLockScheduleFromParams(t *testing.T) {
 			name:    "bad delay",
 			params:  map[string]string{"x-metadata-lock-timeouts": "1", "x-metadata-lock-retry-delay": "30"},
 			wantErr: "x-metadata-lock-retry-delay",
+		},
+		{
+			name:    "delay without a schedule",
+			params:  map[string]string{"x-metadata-lock-retry-delay": "30s"},
+			wantErr: "requires x-metadata-lock-timeouts",
+		},
+		{
+			name:    "negative delay",
+			params:  map[string]string{"x-metadata-lock-timeouts": "1", "x-metadata-lock-retry-delay": "-1s"},
+			wantErr: "must not be negative",
 		},
 		{
 			name:    "bad schedule",
@@ -130,6 +140,8 @@ func TestMetadataLockScheduleFromParams(t *testing.T) {
 	}
 }
 
+// fakeRetries records pauses instead of sleeping, and its jitter adds a quarter of the
+// delay, so a 40s delay pauses for 50s.
 func fakeRetries(timeouts []uint, delay time.Duration) (*Mysql, *[]time.Duration) {
 	var slept []time.Duration
 	return &Mysql{
@@ -168,6 +180,7 @@ func TestRunWithMetadataLockRetries(t *testing.T) {
 
 		err := m.runWithMetadataLockRetries(migr, attempt)
 		assert.ErrorContains(t, err, "couldn't obtain metadata lock in 4 attempts with timeouts of 1s, 1s, 4s, 10s.")
+		assert.True(t, isLockWaitTimeout(err), "unwraps to the last 1205")
 		assert.Equal(t, []uint{1, 1, 4, 10}, *seen)
 		assert.Len(t, *slept, 3, "no pause after the last attempt")
 	})
@@ -178,15 +191,23 @@ func TestRunWithMetadataLockRetries(t *testing.T) {
 		attempt, _ := scripted(lockErr, lockErr)
 
 		err := m.runWithMetadataLockRetries(migr, attempt)
-		assert.ErrorContains(t, err, "timeouts of 1s, 1s. See https://example.com/doc#locks")
+		assert.ErrorContains(t, err, "2 attempts of 1s each. See https://example.com/doc#locks")
 	})
 
-	t.Run("describes a zero entry as the server default", func(t *testing.T) {
+	t.Run("describes a zero entry as the session's value", func(t *testing.T) {
 		m, _ := fakeRetries([]uint{0, 0}, 0)
 		attempt, _ := scripted(lockErr, lockErr)
 
 		err := m.runWithMetadataLockRetries(migr, attempt)
-		assert.ErrorContains(t, err, "timeouts of the server's lock_wait_timeout, the server's lock_wait_timeout.")
+		assert.ErrorContains(t, err, "2 attempts of the session's lock_wait_timeout each.")
+	})
+
+	t.Run("describes a single attempt", func(t *testing.T) {
+		m, _ := fakeRetries([]uint{4}, 0)
+		attempt, _ := scripted(lockErr)
+
+		err := m.runWithMetadataLockRetries(migr, attempt)
+		assert.ErrorContains(t, err, "couldn't obtain metadata lock in 1 attempt of 4s.")
 	})
 
 	t.Run("returns other errors without retrying", func(t *testing.T) {
@@ -200,7 +221,7 @@ func TestRunWithMetadataLockRetries(t *testing.T) {
 		assert.Empty(t, *slept)
 	})
 
-	t.Run("zero delay does not pause", func(t *testing.T) {
+	t.Run("zero delay pauses for zero time", func(t *testing.T) {
 		m, slept := fakeRetries([]uint{1, 1}, 0)
 		attempt, _ := scripted(lockErr, nil)
 
@@ -246,20 +267,20 @@ func TestMetadataLockRetriesAgainstHeldLock(t *testing.T) {
 			return tx
 		}
 
-		d, err := (&Mysql{}).Open(addr + "?x-metadata-lock-timeouts=1,2&x-metadata-lock-retry-delay=10ms")
+		escalatingDriver, err := (&Mysql{}).Open(addr + "?x-metadata-lock-timeouts=1,2&x-metadata-lock-retry-delay=10ms")
 		require.NoError(t, err)
-		t.Cleanup(func() { _ = d.Close() })
-		m := d.(*Mysql)
+		t.Cleanup(func() { _ = escalatingDriver.Close() })
+		m := escalatingDriver.(*Mysql)
 
 		t.Run("statement timeout bounds each attempt, not the schedule", func(t *testing.T) {
-			d, err := (&Mysql{}).Open(addr + "?x-metadata-lock-timeouts=1,1,1&x-metadata-lock-retry-delay=1s&x-statement-timeout=2500")
+			perAttemptDriver, err := (&Mysql{}).Open(addr + "?x-metadata-lock-timeouts=1,1,1&x-metadata-lock-retry-delay=1s&x-statement-timeout=2500")
 			require.NoError(t, err)
-			t.Cleanup(func() { _ = d.Close() })
+			t.Cleanup(func() { _ = perAttemptDriver.Close() })
 			tx := holdLock()
 			defer func() { _ = tx.Rollback() }()
 
-			err = d.(*Mysql).Run(bytes.NewBufferString("ALTER TABLE held ADD COLUMN s INT"))
-			assert.ErrorContains(t, err, "couldn't obtain metadata lock in 3 attempts")
+			err = perAttemptDriver.(*Mysql).Run(bytes.NewBufferString("ALTER TABLE held ADD COLUMN s INT"))
+			assert.ErrorContains(t, err, "couldn't obtain metadata lock in 3 attempts of 1s each")
 		})
 
 		t.Run("gives up after the last timeout", func(t *testing.T) {
