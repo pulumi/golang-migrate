@@ -450,7 +450,7 @@ func (m *Mysql) Run(migration io.Reader) error {
 		if _, rollbackErr := m.conn.ExecContext(context.Background(), "ROLLBACK"); rollbackErr != nil {
 			return &database.Error{
 				OrigErr: rollbackErr,
-				Err:     fmt.Sprintf("rolling back before a retry, after: %v", err),
+				Err:     "timed out waiting for a lock, and then could not roll back",
 				Query:   migr,
 			}
 		}
