@@ -441,7 +441,20 @@ func (m *Mysql) Run(migration io.Reader) error {
 		return m.runOnce(migr, 0)
 	}
 	return m.runWithMetadataLockRetries(migr, func(timeout uint) error {
-		return m.runOnce(migr, timeout)
+		err := m.runOnce(migr, timeout)
+		if !isLockWaitTimeout(err) {
+			return err
+		}
+		// The timeout undoes only the statement that hit it. A transaction the file opened would otherwise keep its
+		// locks through the pause, and the retry's START TRANSACTION would commit it.
+		if _, rollbackErr := m.conn.ExecContext(context.Background(), "ROLLBACK"); rollbackErr != nil {
+			return &database.Error{
+				OrigErr: rollbackErr,
+				Err:     fmt.Sprintf("rolling back before a retry, after: %v", err),
+				Query:   migr,
+			}
+		}
+		return err
 	})
 }
 

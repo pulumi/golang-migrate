@@ -289,6 +289,39 @@ func TestMetadataLockRetriesAgainstHeldLock(t *testing.T) {
 			assert.GreaterOrEqual(t, time.Since(start), 3*time.Second, "waited 1s, then 2s")
 		})
 
+		t.Run("rolls back an open transaction before pausing", func(t *testing.T) {
+			for _, query := range []string{"CREATE TABLE copied (id INT)", "INSERT INTO held (id) VALUES (1)"} {
+				_, err := blocker.ExecContext(ctx, query)
+				require.NoError(t, err)
+			}
+			rowLock, err := blocker.BeginTx(ctx, nil)
+			require.NoError(t, err)
+			_, err = rowLock.ExecContext(ctx, "SELECT id FROM held WHERE id = 1 FOR UPDATE")
+			require.NoError(t, err)
+
+			m.sleep = func(time.Duration) {
+				require.NoError(t, rowLock.Rollback())
+				other, err := blocker.Conn(ctx)
+				require.NoError(t, err)
+				defer func() { _ = other.Close() }()
+				_, err = other.ExecContext(ctx, "SET lock_wait_timeout = 1")
+				require.NoError(t, err)
+				_, err = other.ExecContext(ctx, "ALTER TABLE copied ADD COLUMN c INT")
+				assert.NoError(t, err, "the failed attempt must not hold its locks through the pause")
+			}
+			defer func() { m.sleep = nil }()
+
+			require.NoError(t, m.Run(bytes.NewBufferString(`
+				SET innodb_lock_wait_timeout = 1;
+				START TRANSACTION;
+				INSERT INTO copied (id) SELECT 1;
+				UPDATE held SET id = 2 WHERE id = 1;
+				COMMIT;`)))
+			var rows int
+			require.NoError(t, blocker.QueryRowContext(ctx, "SELECT COUNT(*) FROM copied").Scan(&rows))
+			assert.Equal(t, 1, rows, "the retry must not keep the failed attempt's rows")
+		})
+
 		t.Run("succeeds once the lock is released between attempts", func(t *testing.T) {
 			tx := holdLock()
 			var sleeps int
